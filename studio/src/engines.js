@@ -4,7 +4,7 @@
 // ChatGPT login; subscription modes use whatever login the person made in
 // those tools. API-key modes pass the key to that one child process only.
 import { spawn } from 'node:child_process';
-import { mkdirSync, existsSync, symlinkSync, lstatSync, unlinkSync } from 'node:fs';
+import { mkdirSync, existsSync, symlinkSync, lstatSync, unlinkSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { childEnv, launchable, isElevated } from './env.js';
@@ -68,10 +68,48 @@ function codexHome(appDataDir, withLogin) {
   return home;
 }
 
+// The person's own skills (~/.agents/skills, ~/.codex/skills) load into every
+// Codex run, whatever the config file says. Each SKILL.md found is switched
+// off by path; Codex's built-in skills stay.
+function personalSkills() {
+  const found = [];
+  const walk = (dir, depth) => {
+    let entries = [];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const full = path.join(dir, e.name);
+      if (e.isFile() && e.name === 'SKILL.md') found.push(full);
+      else if (e.isDirectory() && depth < 4) walk(full, depth + 1);
+    }
+  };
+  for (const d of [path.join(os.homedir(), '.agents', 'skills'), path.join(os.homedir(), '.codex', 'skills')]) walk(d, 0);
+  return found.slice(0, 300);
+}
+
+function noSignInDir(appDataDir) {
+  const dir = path.join(appDataDir || os.tmpdir(), 'no-sign-in');
+  try {
+    mkdirSync(dir, { recursive: true });
+  } catch {}
+  return dir;
+}
+
 export function buildCommand({ engine, appDataDir, cliPath, pcPath, repoRoot, cwd, systemText, prompt, resumeId, settings, key, serverEnv = {}, readDirs = [] }) {
   const def = ENGINES[engine];
   if (!def) throw new Error(`AI choice unavailable: ${engine}. Choose an AI in Settings.`);
   const env = childEnv();
+  // The AI researches like the public would. It gets none of the inventor's
+  // own sign-ins: a run once read private GitHub repositories through gh and
+  // Codex's GitHub connector and cited them as public disclosures. The app
+  // reads material repositories itself (git-history.js), so no step needs them.
+  for (const k of Object.keys(env)) if (/^(GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN)$/i.test(k)) delete env[k];
+  env.GH_CONFIG_DIR = noSignInDir(appDataDir);
+  // An empty credential.helper clears every helper git would otherwise use.
+  Object.assign(env, { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '' });
 
   if (def.cli === 'claude') {
     // The server's search keys travel in the environment (Claude starts the
@@ -150,10 +188,32 @@ export function buildCommand({ engine, appDataDir, cliPath, pcPath, repoRoot, cw
     ...mcp('default_tools_approval_mode', '"approve"'),
     ...mcp('startup_timeout_sec', '180'),
     ...mcp('tool_timeout_sec', '900'),
+    // Connectors signed in through the person's ChatGPT account (GitHub,
+    // Drive and others) and control of their browser or desktop reach private
+    // material. Public web search stays on.
+    '-c', 'features.apps=false',
+    '-c', 'features.browser_use=false',
+    '-c', 'features.browser_use_external=false',
+    '-c', 'features.computer_use=false',
+    // The person's own Codex plugins and skills are not part of a patent
+    // run, and memories would carry one invention into another's run.
+    '-c', 'features.plugins=false',
+    '-c', 'features.remote_plugin=false',
+    '-c', 'features.memories=false',
+    '-c', `skills.config=[${personalSkills().map((p) => `{path=${tomlString(p.replace(/\\/g, '/'))},enabled=false}`).join(',')}]`,
     '-c', 'web_search="live"',
     '-c', 'sandbox_workspace_write.network_access=true',
     '-c', `model_reasoning_effort=${tomlString(settings.codexEffort || 'high')}`,
   ];
+  // The Microsoft Store copy of PowerShell (under WindowsApps) cannot start
+  // inside Codex's Windows sandbox (CreateProcessAsUserW: Access is denied),
+  // and Codex picks it first when it is on PATH: every shell command then
+  // fails until Codex gives up on PowerShell. Without that folder Codex uses
+  // the built-in Windows PowerShell, which starts.
+  if (process.platform === 'win32') {
+    const key = Object.keys(env).find((k) => k.toLowerCase() === 'path');
+    if (key) env[key] = env[key].split(';').filter((d) => !/\\WindowsApps(\\|$)/i.test(d)).join(';');
+  }
   if (settings.codexModel) base.push('-m', settings.codexModel);
   if (def.key) {
     if (!key) throw new Error('No OpenAI API key is saved. Add one in Settings.');
@@ -231,7 +291,13 @@ export function normalizeCodex(ev, state) {
       if (!done) out.push({ kind: 'tool', id: it.id, name: it.tool, input: toolInput(it.arguments) });
       else out.push({ kind: 'toolResult', id: it.id, ok: !it.error, text: short(it.error || it.result?.structured_content || it.result?.content?.map?.((c) => c.text).join('\n'), 400) });
     } else if (it.type === 'web_search') {
-      if (!done) out.push({ kind: 'tool', id: it.id, name: 'web search', input: short(it.query || it.action || '', 200) });
+      // Codex fills in the query only when the search finishes; at the start
+      // it reports just {"type":"other"}, which told the inventor nothing.
+      if (done) {
+        const a = it.action || {};
+        const what = it.query || a.query || (Array.isArray(a.queries) && a.queries.filter(Boolean).join(' | ')) || a.url || a.pattern || '';
+        out.push({ kind: 'tool', id: it.id, name: a.type === 'open_page' || a.url ? 'web page' : 'web search', input: short(what || '(no query reported)', 300) });
+      }
     } else if (it.type === 'file_change' && done) {
       out.push({ kind: 'files', text: (it.changes || []).map((c) => `${c.kind} ${c.path}`).join('\n') });
     } else if (it.type === 'todo_list' && done) {

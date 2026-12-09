@@ -42,6 +42,24 @@ export async function installTool(name, onLine) {
   if (!r.ok) throw new Error(`Installing ${OFFICIAL[name].label} failed (code ${r.code}). Read the setup log for the cause.`);
 }
 
+// Graphviz has no per-user installer. On Windows, winget (built into Windows
+// 10 and 11) installs the official package; Windows asks for permission. On a
+// Mac, Homebrew installs it when Homebrew is there.
+export async function installGraphviz(onLine) {
+  if (IS_WIN) {
+    const r = await streamCommand('winget', ['install', '--exact', '--id', 'Graphviz.Graphviz', '--source', 'winget', '--silent', '--accept-package-agreements', '--accept-source-agreements'], { onLine, env: childEnv() });
+    // winget says "already installed" with a non-zero code.
+    if (!r.ok && !existsSync(path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Graphviz', 'bin', 'dot.exe'))) {
+      throw new Error(`Installing Graphviz failed (code ${r.code}). If Windows asked for permission and it was declined, select Install again. Otherwise download it from graphviz.org.`);
+    }
+    return;
+  }
+  const brew = ['/opt/homebrew/bin/brew', '/usr/local/bin/brew'].find((b) => existsSync(b));
+  if (!brew) throw new Error('Graphviz installs on a Mac through Homebrew, which is not on this Mac. Install Homebrew from brew.sh, or skip Graphviz: the AI can draw figures without it.');
+  const r = await streamCommand(brew, ['install', 'graphviz'], { onLine, env: childEnv() });
+  if (!r.ok) throw new Error(`Installing Graphviz failed (code ${r.code}). Read the setup log for the cause.`);
+}
+
 // uv lives in the app's own folder, so it never touches the person's setup.
 export function uvPath(toolsDir) {
   return path.join(toolsDir, IS_WIN ? 'uv.exe' : 'uv');

@@ -1167,7 +1167,14 @@ handle('setup:removeTools', async () => {
   return env(true);
 });
 handle('setup:installTool', async (name) => {
-  if (!['claude', 'codex'].includes(name)) throw new Error('This tool is unavailable. Reopen Setup.');
+  if (!['claude', 'codex', 'graphviz'].includes(name)) throw new Error('This tool is unavailable. Reopen Setup.');
+  if (name === 'graphviz') {
+    await installers.installGraphviz((l) => send('setup:line', l));
+    envCache = null;
+    const after = await env(true);
+    if (!after.graphviz?.installed) throw new Error('The installer finished, but Graphviz was not found. Read the setup log, then select Install again.');
+    return after;
+  }
   await installers.installTool(name, (l) => send('setup:line', l));
   envCache = null;
   const after = await env(true);

@@ -115,7 +115,7 @@ export function loginShellPath() {
 }
 async function lookUpShellPath() {
   const extra = IS_WIN
-    ? [path.join(HOME, '.local', 'bin')]
+    ? [path.join(HOME, '.local', 'bin'), ...[process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean).map((d) => path.join(d, 'Graphviz', 'bin'))]
     : [path.join(HOME, '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin', path.join(HOME, '.npm-global/bin')];
   let shellPath = '';
   if (!IS_WIN) {

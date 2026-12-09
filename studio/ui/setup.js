@@ -24,7 +24,7 @@ async function toolAction(name, act) {
   state.toolBusy = name;
   state.toolAction = act;
   state.loginCancelling = false;
-  state.setupLog = [act === 'install' ? `Installing ${name === 'claude' ? 'Claude Code' : 'Codex'}…` : 'Opening the sign-in page in your browser…'];
+  state.setupLog = [act === 'install' ? `Installing ${{ claude: 'Claude Code', codex: 'Codex', graphviz: 'Graphviz (Windows may ask for permission)' }[name]}…` : 'Opening the sign-in page in your browser…'];
   renderSetup();
   const r = await guard(() => (act === 'install' ? S.installTool(name) : S.login(name)));
   state.toolBusy = null;
@@ -34,7 +34,7 @@ async function toolAction(name, act) {
   if (r?.cancelled) {
     state.setupLog.push('Sign-in cancelled.');
     toast('Sign-in cancelled.');
-  } else if (r) ((state.env = r), toast(act === 'install' ? (aiAvailable(name, r) ? 'Installed and ready.' : 'Installed. Now sign in.') : 'Signed in.'));
+  } else if (r) ((state.env = r), toast(act === 'install' ? (name === 'graphviz' || aiAvailable(name, r) ? 'Installed and ready.' : 'Installed. Now sign in.') : 'Signed in.'));
   renderSetup();
   renderSidebar();
 }
@@ -82,10 +82,15 @@ function toolsOptions(t) {
        <p class="muted small">Closing the tools stops only their background part. Your Claude Code and Codex windows stay open and start the tools again when they next need them; a patent search running there right now would be lost.</p>
        <div class="row" style="flex-wrap:wrap;gap:8px"><button class="btn primary" id="close-update" ${busy ? 'disabled' : ''}>Close the tools and update</button><button class="btn" id="close-only" ${busy ? 'disabled' : ''}>Just close the tools</button><button class="btn" id="held-recheck" ${busy ? 'disabled' : ''}>I closed them, check again</button></div>`
     : '';
-  const canRemove = t?.installed && !t.editable;
-  const remove = canRemove ? `<button class="btn ghost" id="remove-tools" ${busy ? 'disabled' : ''}>Remove the patent tools…</button>` : '';
-  if (!held && !remove) return '';
-  return `<div class="check-item"><div class="ci-icon">${held ? '🔒' : '◻️'}</div><div>${held || '<p class="muted small">Remove the patent tools to reinstall them from scratch or uninstall them.</p>'}${held && remove ? `<div style="margin-top:8px">${remove}</div>` : ''}</div><div>${held ? '' : remove}</div></div>`;
+  if (!held) return '';
+  return `<div class="check-item"><div class="ci-icon">🔒</div><div>${held}</div><div></div></div>`;
+}
+
+// A quiet link under the patent tools, for reinstalling or uninstalling.
+function removeLink(t) {
+  if (!t?.installed || t.editable) return '';
+  const busy = state.installing || state.toolsWork;
+  return `<span class="small" style="display:block;margin-top:6px"><a href="#" id="remove-tools" class="muted" ${busy ? 'aria-disabled="true"' : ''}>Reinstall or uninstall the patent tools…</a></span>`;
 }
 
 async function refreshHolders() {
@@ -117,18 +122,19 @@ async function toolsWork(fn) {
 function removeDialog() {
   const root = $('#modal-root');
   root.innerHTML = `<div class="modal-back"><div class="modal" role="dialog" aria-label="Remove the patent tools">
-    <h2>Remove the patent tools?</h2>
-    <p>This closes the tools wherever they are open and deletes the patent tools folder from this computer. Your inventions and their files are not touched.</p>
-    <p class="muted small">The rulebook search is usually kept in a separate folder, so installing again takes a few minutes. Older installs kept it inside the tools folder; for those, installing again rebuilds it (5 to 45 minutes). Claude Code and Codex lose patent search until the tools are installed again.</p>
-    <label class="row" style="margin-top:14px;gap:8px"><input type="checkbox" id="rm-ok"> I understand. Remove them.</label>
-    <div class="actions"><button class="btn ghost" id="rm-cancel">Cancel</button><button class="btn" id="rm-only" disabled>Remove</button><button class="btn primary" id="rm-reinstall" disabled>Remove and install fresh</button></div>
+    <h2>Reinstall or uninstall the patent tools</h2>
+    <p>Both close the tools wherever they are open and delete the patent tools folder. Your inventions and their files are not touched.</p>
+    <div class="card" style="margin-top:12px"><b>Uninstall</b><p class="small">Removes the patent tools from this computer and stops there. Setup then shows Install. Claude Code and Codex lose patent search until you install again.</p><button class="btn" id="rm-only" disabled>Uninstall</button></div>
+    <div class="card" style="margin-top:10px"><b>Reinstall</b><p class="small">Removes the patent tools, then installs a fresh copy right away. Use this when the tools are acting broken. Usually a few minutes; older installs also rebuild the rulebook (5 to 45 minutes).</p><button class="btn" id="rm-reinstall" disabled>Reinstall</button></div>
+    <label class="row" style="margin-top:14px;gap:8px"><input type="checkbox" id="rm-ok"> I understand the patent tools folder will be deleted.</label>
+    <div class="actions"><button class="btn ghost" id="rm-cancel">Cancel</button></div>
   </div></div>`;
   $('#rm-ok').onchange = (e) => ($('#rm-only').disabled = $('#rm-reinstall').disabled = !e.target.checked);
   $('#rm-cancel').onclick = () => (root.innerHTML = '');
   const go = async (reinstall) => {
     root.innerHTML = '';
     const r = await toolsWork(() => S.removeTools());
-    if (r) ((state.env = r), (state.toolHolders = null), toast('The patent tools were removed.'));
+    if (r) ((state.env = r), (state.toolHolders = null), toast(reinstall ? 'Removed. Installing a fresh copy…' : 'Uninstalled. Select Install to put them back.'));
     renderSetup();
     renderSidebar();
     if (r && reinstall) await runInstall();
@@ -150,13 +156,13 @@ export function renderSetup() {
       !e
         ? '<div class="card muted">Checking installed tools…</div>'
         : `<div class="card">
-      ${toolsItem(e.patentCreator, item)}
+      ${toolsItem(e.patentCreator, (ok, title, text, action) => item(ok, title, text + removeLink(e.patentCreator), action))}
       ${toolsOptions(e.patentCreator)}
       ${aiItem('claude', 'Claude Code', e.claude, k.anthropic, aiAvailable('codex'), e.claude.authMethod === 'claude.ai' ? ' with your Claude subscription' : '', 'Needs a Claude Pro plan or higher, or an Anthropic API key in Settings.')}
       ${aiItem('codex', 'Codex', e.codex, k.openai, aiAvailable('claude'), '', 'Needs a ChatGPT plan that includes Codex, or an OpenAI API key in Settings.')}
       ${state.loginCode ? `<div class="check-item"><div class="ci-icon">🔑</div><div><b>Finish signing in to Claude</b><p>Sign in in your browser, then paste the code shown there.</p><div class="row"><input id="login-code" placeholder="Paste the code here" style="flex:1"><button class="btn primary" id="login-send" ${state.loginCancelling ? 'disabled' : ''}>Finish sign-in</button><button class="btn" data-cancel-login="${state.loginCode}" ${state.loginCancelling ? 'disabled' : ''}>Cancel</button></div></div><div></div></div>` : ''}
       ${item(k.anthropic || k.openai ? true : 'opt', 'API keys (optional)', `Anthropic key: ${k.anthropic ? 'saved' : 'none'} · OpenAI key: ${k.openai ? 'saved' : 'none'}. For pay-per-use billing, add a key in Settings.`)}
-      ${item(e.graphviz.installed ? true : 'opt', 'Graphviz (optional, for drawings)', e.graphviz.installed ? 'Installed. Arranges flowcharts and block diagrams.' : 'Optional tool for arranging flowcharts. The AI can also draw figures directly.')}
+      ${item(e.graphviz.installed ? true : 'opt', 'Graphviz (optional, for drawings)', e.graphviz.installed ? 'Installed. Arranges flowcharts and block diagrams.' : 'Optional. Lays out flowcharts and block diagrams more neatly. Without it the AI draws figures directly.', e.graphviz.installed ? '' : `<button class="btn" data-tool="graphviz" data-act="install" ${state.toolBusy ? 'disabled' : ''}>${state.toolBusy === 'graphviz' ? 'Installing…' : 'Install'}</button>`)}
       <div id="search-item"></div>
     </div>`
     }
@@ -195,7 +201,7 @@ export function renderSetup() {
     if (!state.toolHolders?.holders?.length) await runInstall();
     else (toast(`Still open in ${state.toolHolders.who}.`, true), renderSetup());
   });
-  $('#remove-tools')?.addEventListener('click', removeDialog);
+  $('#remove-tools')?.addEventListener('click', (ev) => (ev.preventDefault(), !(state.installing || state.toolsWork) && removeDialog()));
   if (e?.patentCreator.ready && !e.patentCreator.outdated) {
     const box = $('#search-item');
     box.innerHTML = item('opt', 'Patent search', 'Checking…');
