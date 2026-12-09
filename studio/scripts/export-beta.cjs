@@ -29,7 +29,9 @@ if (first) git(work, 'checkout', '-q', '--orphan', 'clean');
 for (const name of fs.readdirSync(work)) if (name !== '.git') fs.rmSync(path.join(work, name), { recursive: true, force: true });
 const tar = path.join(os.tmpdir(), `pcs-beta-${process.pid}.tar`);
 git(repo, 'archive', '--format=tar', '-o', tar, 'HEAD');
-execFileSync('tar', ['-xf', tar, '-C', work]);
+// Git Bash's GNU tar reads 'C:' as a remote host; Windows' own tar does not.
+const tarCmd = process.platform === 'win32' ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
+execFileSync(tarCmd, ['-xf', tar, '-C', work]);
 fs.rmSync(tar);
 // Visitors to the beta repo come for the app, so its front page is the app's
 // own page. The patent tools' guide stays readable in the public repo.

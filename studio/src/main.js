@@ -2,8 +2,8 @@ import { app, BrowserWindow, ipcMain, shell, dialog, Menu, clipboard } from 'ele
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { readFileSync, existsSync, appendFileSync, mkdirSync, lstatSync, renameSync } from 'node:fs';
-import { detectAll, streamCommand, loginShellPath, childEnv, pyprojectVersion, compareVersions, processesRunningFrom, pythonToolsVersion, pythonVersion, pyprojectMinPython, toolsStatusReady, toolsPython } from './env.js';
+import { readFileSync, existsSync, appendFileSync, mkdirSync, lstatSync, renameSync, rmSync } from 'node:fs';
+import { detectAll, streamCommand, loginShellPath, childEnv, pyprojectVersion, compareVersions, processesRunningFrom, toolHolders, stopProcesses, describeHolders, pythonToolsVersion, pythonVersion, pyprojectMinPython, toolsStatusReady, toolsPython } from './env.js';
 import { loadSettings, saveSettings, keyStatus, setKey, getKey, ensureWorkspace, migrateMacKeys } from './settings.js';
 import * as projects from './projects.js';
 import { PHASES, SECOND_OPINION, phaseById, statusProtocol, questionsFile, parseStatus, parseDecision, LAYOUT } from './workflow.js';
@@ -890,7 +890,7 @@ function gateLine(s) {
 
 // Only the app's own page may call in.
 function handle(channel, fn) {
-  const setupWork = ['setup:install', 'setup:installTool', 'setup:login'].includes(channel);
+  const setupWork = ['setup:install', 'setup:installTool', 'setup:login', 'setup:closeTools', 'setup:removeTools'].includes(channel);
   ipcMain.handle(channel, async (e, ...args) => {
     if (!e.senderFrame || e.senderFrame.url.split('#')[0] !== INDEX_URL) return { ok: false, error: 'This request came from outside the app. Open Patent Creator Studio to continue.' };
     if (setupWork && updater.isInstalling()) return { ok: false, error: 'The app is updating. Wait for it to restart.' };
@@ -1071,9 +1071,11 @@ handle('setup:install', async () => {
   // Studio, or Claude Code using the tools), and a half-finished replacement
   // leaves a broken install, so the update waits until nothing runs from it.
   if (isWin && existsSync(venv)) {
-    const running = await processesRunningFrom(venv);
+    const holders = await toolHolders(venv);
+    const running = holders ?? (await processesRunningFrom(venv));
     if (running?.length) {
-      throw new Error(`The patent tools are open in another program (${running.length === 1 ? 'one program' : `${running.length} programs`}: another Patent Creator Studio window, or Claude Code). Close it, then select Update again.`);
+      const who = holders ? describeHolders(holders) : 'another program';
+      throw new Error(`The patent tools are open in ${who}. Select "Close the tools and update" below, or close ${holders?.length > 1 ? 'those programs' : 'it'} yourself and select Update again.`);
     }
   }
 
@@ -1113,6 +1115,54 @@ handle('setup:install', async () => {
   // A saved path to some other copy would keep the app on that copy.
   const saved = loadSettings().patentCreatorPath;
   if (saved && path.resolve(saved) !== path.resolve(pc)) saveSettings({ patentCreatorPath: pc });
+  envCache = null;
+  return env(true);
+});
+// The tools folder the app uses: the found copy's own virtual environment,
+// or the app's usual folder.
+async function toolsFolder() {
+  const found = (await env(true)).patentCreator;
+  const py = found?.python;
+  if (found?.installed && found.inPlace && py) return { venv: path.dirname(path.dirname(py)), found };
+  return { venv: path.join(os.homedir(), 'patent-creator-venv'), found };
+}
+handle('setup:toolHolders', async () => {
+  const { venv } = await toolsFolder();
+  if (!existsSync(venv)) return { holders: [], who: '' };
+  const holders = (await toolHolders(venv)) || [];
+  return { holders, who: describeHolders(holders) };
+});
+// Stops the tools wherever they run (Claude Code, Codex, another Studio).
+// Those windows stay open and start the tools again when next needed; a
+// patent search in progress there is lost.
+async function closeTools(venv) {
+  if (ops.size || fixRounds.size) throw new Error('A step is running. Let it finish or stop it first.');
+  await gates.disconnect();
+  for (let i = 0; i < 3; i++) {
+    const holders = await toolHolders(venv);
+    if (holders === null) throw new Error('Windows did not say which programs are using the patent tools. Close Claude Code and Codex, then try again.');
+    if (!holders.length) return;
+    await stopProcesses(holders.map((h) => h.pid));
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  const left = await toolHolders(venv);
+  if (left?.length) throw new Error(`The patent tools are still open in ${describeHolders(left)}. Close ${left.length > 1 ? 'those programs' : 'it'}, then try again.`);
+}
+handle('setup:closeTools', async () => {
+  const { venv } = await toolsFolder();
+  if (existsSync(venv)) await closeTools(venv);
+  return true;
+});
+// Removes the tools folder. The rulebook normally lives outside it (in the
+// app-data folder) and is kept, so installing again is quick.
+handle('setup:removeTools', async () => {
+  const { venv, found } = await toolsFolder();
+  if (found?.editable) throw new Error('These patent tools are a development copy linked to a source folder. Remove them there.');
+  if (!existsSync(path.join(venv, 'pyvenv.cfg'))) throw new Error(`No patent tools folder the app can remove was found at ${venv}.`);
+  await closeTools(venv);
+  rmSync(venv, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 });
+  const saved = loadSettings().patentCreatorPath;
+  if (saved && path.resolve(saved).startsWith(path.resolve(venv) + path.sep)) saveSettings({ patentCreatorPath: '' });
   envCache = null;
   return env(true);
 });

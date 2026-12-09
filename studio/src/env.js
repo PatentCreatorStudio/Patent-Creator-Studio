@@ -276,6 +276,51 @@ export async function processesRunningFrom(folder) {
   return r.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 }
 
+// Windows: who is holding the tools open, named so a person can act on it.
+// Each entry is the outermost tools process of one holder (its own children
+// run from the same folder and stop with it) and the program that started it.
+const OWNER_NAMES = { 'claude.exe': 'Claude Code', 'codex.exe': 'Codex', 'patent creator studio.exe': 'Patent Creator Studio' };
+export async function toolHolders(folder) {
+  if (!IS_WIN) return [];
+  const prefix = path.resolve(folder).replace(/'/g, "''") + '\\';
+  const ps = `$all = @{}; Get-CimInstance Win32_Process | ForEach-Object { $all[[int]$_.ProcessId] = $_ }
+$in = { param($p) $p -and $p.ExecutablePath -and $p.ExecutablePath.StartsWith('${prefix}', [StringComparison]::OrdinalIgnoreCase) }
+$out = foreach ($p in $all.Values) { if (-not (& $in $p)) { continue }; $par = $all[[int]$p.ParentProcessId]; if (& $in $par) { continue }
+  $o = $par; while ($o -and ($o.Name -match '^(python|pythonw|uv|cmd|conhost)\\.exe$')) { $o = $all[[int]$o.ParentProcessId] }
+  [pscustomobject]@{ pid = [int]$p.ProcessId; name = $p.Name; ownerPid = $(if ($o) { [int]$o.ProcessId } else { 0 }); owner = $(if ($o) { $o.Name } else { '' }) } }
+ConvertTo-Json -Compress -InputObject @($out)`;
+  const r = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 30000 });
+  if (!r.ok) return null;
+  let list;
+  try {
+    list = JSON.parse(r.stdout.trim() || '[]');
+  } catch {
+    return null;
+  }
+  return (Array.isArray(list) ? list : [list]).filter(Boolean).map((h) => ({
+    pid: h.pid,
+    ownerPid: h.ownerPid,
+    owner: h.ownerPid === process.pid ? 'this app' : OWNER_NAMES[String(h.owner).toLowerCase()] || (h.owner ? String(h.owner).replace(/\.exe$/i, '') : 'a program that has closed'),
+  }));
+}
+
+// Stops tools processes (and the processes they started). Only the tools'
+// own processes are touched; the windows that started them stay open.
+export async function stopProcesses(pids) {
+  if (!IS_WIN) return;
+  for (const pid of pids) {
+    if (Number.isInteger(pid) && pid > 0) await run('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { timeout: 20000 });
+  }
+}
+
+// "Claude Code (2 windows) and Codex"
+export function describeHolders(holders) {
+  const counts = new Map();
+  for (const h of holders) counts.set(h.owner, (counts.get(h.owner) || 0) + 1);
+  const parts = [...counts].map(([o, n]) => (n > 1 && o !== 'this app' ? `${o} (${n} windows)` : o));
+  return parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0] || '';
+}
+
 export async function pythonToolsVersion(py) {
   const r = await run(py, ['-I', '-c', VERSION_PROBE], { cwd: HOME, timeout: 30000 });
   try {
